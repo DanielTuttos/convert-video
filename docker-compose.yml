@@ -1,0 +1,14 @@
+services:
+  transcodex:
+    build: .
+    container_name: transcodex
+    ports:
+      - "7860:7860"
+    volumes:
+      # Persiste los archivos convertidos en tu máquina
+      - ./outputs:/tmp/videoconv/outputs
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+    # Límite de memoria opcional (ajusta según tu equipo)
+    # mem_limit: 4g

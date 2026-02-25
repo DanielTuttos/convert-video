@@ -1,0 +1,1110 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TRANSCODEX — Conversor de Video</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Bebas+Neue&family=Inter:wght@300;400;500&display=swap" rel="stylesheet">
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg: #080a0c;
+    --bg2: #0e1215;
+    --bg3: #141a1f;
+    --border: #1e2832;
+    --accent: #00e5ff;
+    --accent2: #ff6b00;
+    --success: #00ff88;
+    --error: #ff3b5c;
+    --warning: #ffcc00;
+    --text: #c8d8e8;
+    --text2: #5a7080;
+    --text3: #8aa0b0;
+    --mono: 'Share Tech Mono', monospace;
+    --display: 'Bebas Neue', sans-serif;
+    --body: 'Inter', sans-serif;
+  }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--body);
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Grid Background */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(0,229,255,0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,229,255,0.03) 1px, transparent 1px);
+    background-size: 40px 40px;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  /* Scanlines */
+  body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: repeating-linear-gradient(
+      0deg,
+      transparent,
+      transparent 2px,
+      rgba(0,0,0,0.08) 2px,
+      rgba(0,0,0,0.08) 4px
+    );
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .container {
+    position: relative;
+    z-index: 1;
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* HEADER */
+  header {
+    border-bottom: 1px solid var(--border);
+    padding: 20px 0;
+    position: relative;
+  }
+
+  .header-inner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .logo {
+    font-family: var(--display);
+    font-size: 2.4rem;
+    letter-spacing: 4px;
+    color: var(--accent);
+    text-shadow: 0 0 20px rgba(0,229,255,0.4);
+    position: relative;
+  }
+  .logo span {
+    color: var(--accent2);
+    text-shadow: 0 0 20px rgba(255,107,0,0.5);
+  }
+
+  .logo-sub {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--text2);
+    letter-spacing: 3px;
+    margin-top: -4px;
+  }
+
+  .header-tag {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    color: var(--text2);
+    border: 1px solid var(--border);
+    padding: 4px 10px;
+    letter-spacing: 2px;
+  }
+
+  /* STATUS BAR */
+  .status-bar {
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 0;
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    color: var(--text2);
+    overflow: hidden;
+  }
+
+  .status-bar-inner {
+    display: flex;
+    gap: 32px;
+    align-items: center;
+  }
+
+  .status-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--success);
+    animation: pulse 2s infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+  }
+
+  /* MAIN */
+  main {
+    padding: 48px 0 80px;
+  }
+
+  .section-label {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--accent);
+    letter-spacing: 3px;
+    text-transform: uppercase;
+    margin-bottom: 8px;
+  }
+
+  h2 {
+    font-family: var(--display);
+    font-size: 1.8rem;
+    letter-spacing: 2px;
+    color: var(--text);
+    margin-bottom: 24px;
+  }
+
+  /* CONTROLS ROW */
+  .controls-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 28px;
+  }
+
+  .control-block {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    padding: 18px 20px;
+  }
+
+  .control-block label {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--accent);
+    letter-spacing: 2px;
+    display: block;
+    margin-bottom: 10px;
+  }
+
+  select, input {
+    width: 100%;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.85rem;
+    padding: 10px 14px;
+    outline: none;
+    appearance: none;
+    cursor: pointer;
+    transition: border-color 0.2s;
+  }
+
+  select:hover, select:focus { border-color: var(--accent); }
+
+  .select-wrap { position: relative; }
+  .select-wrap::after {
+    content: '▾';
+    position: absolute;
+    right: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--accent);
+    pointer-events: none;
+    font-size: 0.7rem;
+  }
+
+  .quality-btns {
+    display: flex;
+    gap: 8px;
+  }
+
+  .q-btn {
+    flex: 1;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    color: var(--text2);
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 1px;
+    padding: 10px 4px;
+    cursor: pointer;
+    text-align: center;
+    transition: all 0.15s;
+    text-transform: uppercase;
+  }
+
+  .q-btn:hover { border-color: var(--text3); color: var(--text); }
+  .q-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #000;
+    font-weight: 600;
+  }
+
+  /* DROP ZONE */
+  .drop-zone {
+    background: var(--bg2);
+    border: 2px dashed var(--border);
+    padding: 60px 40px;
+    text-align: center;
+    cursor: pointer;
+    transition: all 0.2s;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .drop-zone::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(135deg, rgba(0,229,255,0.03) 0%, transparent 60%);
+    pointer-events: none;
+  }
+
+  .drop-zone:hover, .drop-zone.drag-over {
+    border-color: var(--accent);
+    background: rgba(0,229,255,0.04);
+  }
+
+  .drop-zone.drag-over {
+    box-shadow: inset 0 0 30px rgba(0,229,255,0.08);
+  }
+
+  .drop-icon {
+    font-size: 3rem;
+    margin-bottom: 16px;
+    display: block;
+    filter: grayscale(1);
+    transition: filter 0.2s;
+  }
+  .drop-zone:hover .drop-icon { filter: none; }
+
+  .drop-zone h3 {
+    font-family: var(--display);
+    font-size: 1.6rem;
+    letter-spacing: 3px;
+    color: var(--text);
+    margin-bottom: 8px;
+  }
+
+  .drop-zone p {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--text2);
+    letter-spacing: 1px;
+  }
+
+  .drop-zone p span {
+    color: var(--accent);
+  }
+
+  #file-input { display: none; }
+
+  /* FILE LIST */
+  .file-list {
+    margin-top: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .file-card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    padding: 14px 18px;
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    align-items: center;
+    gap: 16px;
+    position: relative;
+    overflow: hidden;
+    animation: slideIn 0.2s ease-out;
+  }
+
+  @keyframes slideIn {
+    from { opacity: 0; transform: translateX(-10px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+
+  .file-card::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background: var(--border);
+    transition: background 0.3s;
+  }
+
+  .file-card.converting::before { background: var(--accent); }
+  .file-card.done::before { background: var(--success); }
+  .file-card.error::before { background: var(--error); }
+  .file-card.queued::before { background: var(--warning); }
+
+  .file-type-badge {
+    font-family: var(--display);
+    font-size: 0.9rem;
+    letter-spacing: 1px;
+    color: var(--bg);
+    background: var(--text2);
+    padding: 2px 8px;
+    min-width: 50px;
+    text-align: center;
+  }
+
+  .file-info { overflow: hidden; }
+
+  .file-name {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-bottom: 4px;
+  }
+
+  .file-meta {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--text2);
+    letter-spacing: 1px;
+  }
+
+  .progress-bar-wrap {
+    margin-top: 8px;
+    height: 3px;
+    background: var(--bg3);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .progress-bar {
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.5s;
+    box-shadow: 0 0 8px var(--accent);
+    position: relative;
+  }
+
+  .progress-bar::after {
+    content: '';
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: 20px;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.3));
+    animation: shimmer 1s infinite;
+  }
+
+  @keyframes shimmer {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  .progress-bar.done-bar {
+    background: var(--success);
+    box-shadow: 0 0 8px var(--success);
+  }
+  .progress-bar.done-bar::after { display: none; }
+
+  .file-status {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .status-queued { color: var(--warning); }
+  .status-uploading { color: var(--accent); }
+  .status-converting { color: var(--accent); }
+  .status-done { color: var(--success); }
+  .status-error { color: var(--error); }
+  .status-cancelled { color: var(--text2); }
+
+  .file-actions {
+    display: flex;
+    gap: 8px;
+  }
+
+  .btn-dl, .btn-cancel, .btn-remove {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 1px;
+    padding: 6px 14px;
+    cursor: pointer;
+    border: 1px solid;
+    text-transform: uppercase;
+    transition: all 0.15s;
+    background: transparent;
+    text-decoration: none;
+    display: inline-block;
+  }
+
+  .btn-dl {
+    border-color: var(--success);
+    color: var(--success);
+  }
+  .btn-dl:hover { background: var(--success); color: #000; }
+
+  .btn-cancel {
+    border-color: var(--error);
+    color: var(--error);
+  }
+  .btn-cancel:hover { background: var(--error); color: #fff; }
+
+  .btn-remove {
+    border-color: var(--border);
+    color: var(--text2);
+  }
+  .btn-remove:hover { border-color: var(--text3); color: var(--text); }
+
+  .btn-delete {
+    border-color: var(--error);
+    color: var(--error);
+    opacity: 0.6;
+  }
+  .btn-delete:hover { background: var(--error); color: #fff; opacity: 1; }
+
+  .expiry-label {
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    color: var(--text2);
+    letter-spacing: 1px;
+    padding: 6px 0;
+    white-space: nowrap;
+  }
+
+  /* CONVERT BUTTON */
+  .convert-row {
+    margin-top: 28px;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+  }
+
+  .btn-convert {
+    background: var(--accent);
+    color: #000;
+    font-family: var(--display);
+    font-size: 1.2rem;
+    letter-spacing: 4px;
+    border: none;
+    padding: 16px 48px;
+    cursor: pointer;
+    position: relative;
+    overflow: hidden;
+    transition: all 0.2s;
+    clip-path: polygon(8px 0%, 100% 0%, calc(100% - 8px) 100%, 0% 100%);
+  }
+
+  .btn-convert:hover {
+    background: #fff;
+    box-shadow: 0 0 30px rgba(0,229,255,0.4);
+  }
+
+  .btn-convert:disabled {
+    background: var(--border);
+    color: var(--text2);
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  .btn-clear {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 2px;
+    color: var(--text2);
+    background: none;
+    border: 1px solid var(--border);
+    padding: 12px 20px;
+    cursor: pointer;
+    transition: all 0.15s;
+    text-transform: uppercase;
+  }
+
+  .btn-clear:hover { border-color: var(--text3); color: var(--text); }
+
+  .convert-info {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--text2);
+    letter-spacing: 1px;
+  }
+
+  /* TERMINAL LOG */
+  .terminal {
+    margin-top: 40px;
+    background: #060809;
+    border: 1px solid var(--border);
+    border-top: 2px solid var(--accent);
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .terminal-header {
+    background: var(--bg3);
+    padding: 8px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .terminal-header span {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--text2);
+    letter-spacing: 2px;
+  }
+
+  .terminal-dots { display: flex; gap: 5px; }
+  .terminal-dots i {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    display: block;
+  }
+
+  .terminal-body {
+    padding: 16px;
+    height: 150px;
+    overflow-y: auto;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    line-height: 1.8;
+  }
+
+  .log-line {
+    animation: fadeIn 0.2s;
+  }
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+
+  .log-time { color: var(--text2); }
+  .log-info { color: var(--accent); }
+  .log-success { color: var(--success); }
+  .log-error { color: var(--error); }
+  .log-warn { color: var(--warning); }
+
+  /* FORMATS GRID */
+  .formats-section { margin-top: 60px; }
+
+  .formats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(90px, 1fr));
+    gap: 8px;
+    margin-top: 16px;
+  }
+
+  .format-chip {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    padding: 10px;
+    text-align: center;
+    font-family: var(--display);
+    font-size: 1rem;
+    letter-spacing: 2px;
+    color: var(--text2);
+    transition: all 0.15s;
+    cursor: default;
+  }
+
+  .format-chip:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: rgba(0,229,255,0.04);
+  }
+
+  /* FOOTER */
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 20px 0;
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--text2);
+    letter-spacing: 2px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  /* Responsive */
+  @media (max-width: 700px) {
+    .controls-row { grid-template-columns: 1fr; }
+    .file-card { grid-template-columns: auto 1fr; }
+    .file-status, .file-actions { grid-column: 2; }
+    .convert-row { flex-direction: column; align-items: flex-start; }
+  }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track { background: var(--bg); }
+  ::-webkit-scrollbar-thumb { background: var(--border); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--text2); }
+
+  .glow-text {
+    text-shadow: 0 0 10px currentColor;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="container">
+    <div class="header-inner">
+      <div>
+        <div class="logo">TRANS<span>CO</span>DEX</div>
+        <div class="logo-sub">VIDEO CONVERSION ENGINE v2.1</div>
+      </div>
+      <div class="header-tag">FFmpeg POWERED</div>
+    </div>
+  </div>
+</header>
+
+<div class="status-bar">
+  <div class="container">
+    <div class="status-bar-inner">
+      <div class="status-item"><i class="dot"></i> SISTEMA EN LÍNEA</div>
+      <div class="status-item">MOTOR: FFMPEG 6.1.1</div>
+      <div class="status-item">MÁXIMO: 10 ARCHIVOS / 4GB c/u</div>
+      <div class="status-item" id="job-counter">JOBS: 0</div>
+    </div>
+  </div>
+</div>
+
+<main>
+  <div class="container">
+
+    <div class="section-label">// CONFIGURACIÓN DE CONVERSIÓN</div>
+    <h2>PARÁMETROS</h2>
+
+    <div class="controls-row">
+      <div class="control-block">
+        <label>▶ FORMATO DE SALIDA</label>
+        <div class="select-wrap">
+          <select id="format-select">
+            <option value="mp4">MP4</option>
+            <option value="webm">WEBM</option>
+            <option value="avi">AVI</option>
+            <option value="mov">MOV</option>
+            <option value="mkv">MKV</option>
+            <option value="flv">FLV</option>
+            <option value="wmv">WMV</option>
+            <option value="mpeg">MPEG</option>
+            <option value="gif">GIF (animado)</option>
+            <option value="mp3">MP3 (solo audio)</option>
+            <option value="aac">AAC (solo audio)</option>
+            <option value="wav">WAV (solo audio)</option>
+            <option value="ogg">OGG (solo audio)</option>
+          </select>
+        </div>
+      </div>
+      <div class="control-block">
+        <label>▶ CALIDAD</label>
+        <div class="quality-btns">
+          <button class="q-btn" data-q="low">BAJA</button>
+          <button class="q-btn active" data-q="medium">MEDIA</button>
+          <button class="q-btn" data-q="high">ALTA</button>
+        </div>
+      </div>
+      <div class="control-block">
+        <label>▶ ESTADÍSTICAS</label>
+        <div style="font-family: var(--mono); font-size: 0.72rem; color: var(--text2);">
+          <div>ARCHIVOS EN COLA: <span id="stat-queued" style="color:var(--warning)">0</span></div>
+          <div style="margin-top:4px">COMPLETADOS: <span id="stat-done" style="color:var(--success)">0</span></div>
+          <div style="margin-top:4px">CON ERROR: <span id="stat-error" style="color:var(--error)">0</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="section-label">// ARCHIVOS DE ENTRADA</div>
+    <h2>CARGAR VIDEOS</h2>
+
+    <div class="drop-zone" id="drop-zone">
+      <span class="drop-icon">🎬</span>
+      <h3>ARRASTRA TUS VIDEOS AQUÍ</h3>
+      <p>O haz clic para seleccionar — Hasta <span>10 archivos</span> de máximo <span>4GB</span> cada uno</p>
+      <p style="margin-top:8px">Formatos soportados: <span>MP4, AVI, MOV, MKV, WEBM, FLV, WMV, MPEG y más</span></p>
+      <input type="file" id="file-input" multiple accept="video/*,audio/*,.mkv,.flv,.wmv,.avi,.mpeg,.mpg">
+    </div>
+
+    <div class="file-list" id="file-list"></div>
+
+    <div class="convert-row">
+      <button class="btn-convert" id="btn-convert" disabled>CONVERTIR</button>
+      <button class="btn-clear" id="btn-clear">LIMPIAR TODO</button>
+      <span class="convert-info" id="convert-info">SELECCIONA ARCHIVOS PARA COMENZAR</span>
+    </div>
+
+    <div class="terminal">
+      <div class="terminal-header">
+        <div class="terminal-dots">
+          <i style="background:#ff5f57"></i>
+          <i style="background:#ffbd2e"></i>
+          <i style="background:#28ca41"></i>
+        </div>
+        <span>TRANSCODEX LOG STREAM</span>
+      </div>
+      <div class="terminal-body" id="log-output">
+        <div class="log-line"><span class="log-time">[00:00:00]</span> <span class="log-info">Sistema iniciado. Esperando archivos...</span></div>
+      </div>
+    </div>
+
+    <div class="formats-section">
+      <div class="section-label">// FORMATOS SOPORTADOS</div>
+      <h2>COMPATIBILIDAD</h2>
+      <div class="formats-grid" id="formats-grid"></div>
+    </div>
+
+  </div>
+</main>
+
+<footer>
+  <div class="container" style="width:100%; display:flex; justify-content:space-between;">
+    <span>TRANSCODEX © 2025 — MOTOR FFmpeg</span>
+    <span>MAX 10 ARCHIVOS · 4GB · CONVERSIÓN EN SERVIDOR</span>
+  </div>
+</footer>
+
+<script>
+const API = '';
+
+// State
+let pendingFiles = []; // {file, id (local)}
+let jobs = {}; // jobId -> {id, name, status, progress, ...}
+let quality = 'medium';
+let pollInterval = null;
+
+// Formats
+const formats = ['MP4','WEBM','AVI','MOV','MKV','FLV','WMV','MPEG','GIF','MP3','AAC','WAV','OGG'];
+const fmtGrid = document.getElementById('formats-grid');
+formats.forEach(f => {
+  const chip = document.createElement('div');
+  chip.className = 'format-chip';
+  chip.textContent = f;
+  fmtGrid.appendChild(chip);
+});
+
+// Logging
+function log(msg, type='info') {
+  const logOut = document.getElementById('log-output');
+  const now = new Date();
+  const ts = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map(n => String(n).padStart(2,'0')).join(':');
+  const line = document.createElement('div');
+  line.className = 'log-line';
+  line.innerHTML = `<span class="log-time">[${ts}]</span> <span class="log-${type}">${msg}</span>`;
+  logOut.appendChild(line);
+  logOut.scrollTop = logOut.scrollHeight;
+}
+
+// Quality buttons
+document.querySelectorAll('.q-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.q-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    quality = btn.dataset.q;
+    log(`Calidad configurada: ${quality.toUpperCase()}`, 'info');
+  });
+});
+
+// Drop zone
+const dropZone = document.getElementById('drop-zone');
+const fileInput = document.getElementById('file-input');
+
+dropZone.addEventListener('click', () => fileInput.click());
+
+dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('drag-over'); });
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
+dropZone.addEventListener('drop', e => {
+  e.preventDefault();
+  dropZone.classList.remove('drag-over');
+  handleFiles([...e.dataTransfer.files]);
+});
+
+fileInput.addEventListener('change', () => handleFiles([...fileInput.files]));
+
+function formatBytes(bytes) {
+  if (bytes === 0) return '0 B';
+  const k = 1024;
+  const sizes = ['B','KB','MB','GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return (bytes / Math.pow(k, i)).toFixed(1) + ' ' + sizes[i];
+}
+
+function getExt(name) {
+  return name.split('.').pop().toUpperCase();
+}
+
+function handleFiles(files) {
+  const MAX = 10;
+  const MAX_SIZE = 4 * 1024 * 1024 * 1024;
+
+  if (pendingFiles.length + files.length > MAX) {
+    log(`ERROR: Máximo ${MAX} archivos permitidos`, 'error');
+    alert(`Máximo ${MAX} archivos. Ya tienes ${pendingFiles.length} seleccionados.`);
+    return;
+  }
+
+  let added = 0;
+  files.forEach(file => {
+    if (file.size > MAX_SIZE) {
+      log(`RECHAZADO: ${file.name} — supera 4GB`, 'error');
+      return;
+    }
+    const localId = 'local_' + Math.random().toString(36).slice(2);
+    pendingFiles.push({ file, localId });
+    renderPendingFile(file, localId);
+    log(`Archivo cargado: ${file.name} (${formatBytes(file.size)})`, 'info');
+    added++;
+  });
+
+  if (added > 0) {
+    updateConvertBtn();
+  }
+  fileInput.value = '';
+}
+
+function renderPendingFile(file, localId) {
+  const list = document.getElementById('file-list');
+  const card = document.createElement('div');
+  card.className = 'file-card';
+  card.id = 'card-' + localId;
+  card.innerHTML = `
+    <div class="file-type-badge">${getExt(file.name)}</div>
+    <div class="file-info">
+      <div class="file-name">${file.name}</div>
+      <div class="file-meta">${formatBytes(file.size)} — PENDIENTE</div>
+    </div>
+    <div class="file-status status-queued">PENDIENTE</div>
+    <div class="file-actions">
+      <button class="btn-remove" onclick="removeFile('${localId}')">✕</button>
+    </div>
+  `;
+  list.appendChild(card);
+}
+
+function removeFile(localId) {
+  pendingFiles = pendingFiles.filter(f => f.localId !== localId);
+  const card = document.getElementById('card-' + localId);
+  if (card) card.remove();
+  updateConvertBtn();
+}
+
+function updateConvertBtn() {
+  const btn = document.getElementById('btn-convert');
+  const info = document.getElementById('convert-info');
+  const n = pendingFiles.length;
+  btn.disabled = n === 0;
+  info.textContent = n > 0 ? `${n} ARCHIVO${n>1?'S':''} LISTO${n>1?'S':''}` : 'SELECCIONA ARCHIVOS PARA COMENZAR';
+}
+
+// Clear all
+document.getElementById('btn-clear').addEventListener('click', () => {
+  pendingFiles = [];
+  jobs = {};
+  document.getElementById('file-list').innerHTML = '';
+  updateConvertBtn();
+  updateStats();
+  log('Cola limpiada', 'warn');
+});
+
+// CONVERT
+document.getElementById('btn-convert').addEventListener('click', async () => {
+  if (pendingFiles.length === 0) return;
+
+  const format = document.getElementById('format-select').value;
+  const btn = document.getElementById('btn-convert');
+  btn.disabled = true;
+
+  const formData = new FormData();
+  formData.append('format', format);
+  formData.append('quality', quality);
+  pendingFiles.forEach(({ file }) => formData.append('videos', file));
+
+  log(`Iniciando conversión de ${pendingFiles.length} archivo(s) → ${format.toUpperCase()}`, 'info');
+
+  try {
+    const res = await fetch('/api/upload', { method: 'POST', body: formData });
+    const data = await res.json();
+
+    if (data.error) {
+      log(`ERROR: ${data.error}`, 'error');
+      btn.disabled = false;
+      return;
+    }
+
+    // Map job ids to local files
+    data.job_ids.forEach((jobId, i) => {
+      const { file, localId } = pendingFiles[i];
+      jobs[jobId] = { localId, name: file.name, status: 'queued' };
+
+      // Update card
+      const card = document.getElementById('card-' + localId);
+      if (card) {
+        card.id = 'card-' + jobId;
+        card.dataset.jobId = jobId;
+        updateCard(jobId, { status: 'queued', progress: 0 });
+      }
+      log(`Job creado [${jobId.slice(0,8)}] para: ${file.name}`, 'info');
+    });
+
+    pendingFiles = [];
+    updateConvertBtn();
+    startPolling();
+    updateJobCounter();
+
+  } catch(e) {
+    log(`ERROR DE RED: ${e.message}`, 'error');
+    btn.disabled = false;
+  }
+});
+
+function updateCard(jobId, job) {
+  const card = document.getElementById('card-' + jobId);
+  if (!card) return;
+
+  // Remove old status classes
+  card.classList.remove('converting','done','error','queued');
+  card.classList.add(job.status === 'converting' ? 'converting' : job.status);
+
+  const statusEl = card.querySelector('.file-status');
+  const metaEl = card.querySelector('.file-meta');
+  const actionsEl = card.querySelector('.file-actions');
+
+  if (statusEl) {
+    statusEl.className = `file-status status-${job.status}`;
+    const labels = {
+      queued: 'EN COLA', uploading: 'SUBIENDO', converting: `CONVIRTIENDO ${job.progress||0}%`,
+      done: 'COMPLETO ✓', error: 'ERROR ✗', cancelled: 'CANCELADO'
+    };
+    statusEl.textContent = labels[job.status] || job.status.toUpperCase();
+  }
+
+  // Progress bar
+  let progressWrap = card.querySelector('.progress-bar-wrap');
+  if (!progressWrap && (job.status === 'converting' || job.status === 'queued')) {
+    progressWrap = document.createElement('div');
+    progressWrap.className = 'progress-bar-wrap';
+    progressWrap.innerHTML = '<div class="progress-bar" style="width:0%"></div>';
+    const info = card.querySelector('.file-info');
+    info.appendChild(progressWrap);
+  }
+  if (progressWrap) {
+    const bar = progressWrap.querySelector('.progress-bar');
+    if (bar) {
+      bar.style.width = (job.progress || 0) + '%';
+      if (job.status === 'done') bar.classList.add('done-bar');
+    }
+  }
+
+  // Actions
+  if (actionsEl) {
+    if (job.status === 'done') {
+      const expires = job.expires_in != null ? formatExpiry(job.expires_in) : '';
+      actionsEl.innerHTML =
+        `<span class="expiry-label">${expires}</span>` +
+        `<a class="btn-dl" href="/api/download/${jobId}" download>DESCARGAR</a>` +
+        `<button class="btn-delete" onclick="deleteJob('${jobId}')">&#128465;</button>`;
+    } else if (job.status === 'converting' || job.status === 'queued') {
+      actionsEl.innerHTML = `<button class="btn-cancel" onclick="cancelJob('${jobId}')">CANCELAR</button>`;
+    } else {
+      actionsEl.innerHTML = `<button class="btn-delete" onclick="deleteJob('${jobId}')">&#128465; BORRAR</button>`;
+    }
+  }
+}
+
+function formatExpiry(seconds) {
+  if (seconds <= 0) return 'EXPIRADO';
+  const m = Math.floor(seconds / 60);
+  const h = Math.floor(m / 60);
+  if (h > 0) return '⏱ ' + h + 'h ' + (m % 60) + 'm';
+  return '⏱ ' + m + 'm';
+}
+
+async function deleteJob(jobId) {
+  await fetch('/api/delete/' + jobId, { method: 'POST' });
+  const card = document.getElementById('card-' + jobId);
+  if (card) card.remove();
+  delete jobs[jobId];
+  updateStats();
+  updateJobCounter();
+  log('Job eliminado: ' + jobId.slice(0,8), 'warn');
+}
+
+async function cancelJob(jobId) {
+  await fetch('/api/cancel/' + jobId, { method: 'POST' });
+  log('Job cancelado: ' + jobId.slice(0,8), 'warn');
+}
+
+function startPolling() {
+  if (pollInterval) return;
+  pollInterval = setInterval(pollJobs, 1500);
+}
+
+async function pollJobs() {
+  const activeJobIds = Object.keys(jobs).filter(id => {
+    const j = jobs[id];
+    return j.status !== 'done' && j.status !== 'error' && j.status !== 'cancelled';
+  });
+
+  if (activeJobIds.length === 0) {
+    clearInterval(pollInterval);
+    pollInterval = null;
+    return;
+  }
+
+  for (const jobId of activeJobIds) {
+    try {
+      const res = await fetch(`/api/status/${jobId}`);
+      const data = await res.json();
+      const prev = jobs[jobId] || {};
+
+      jobs[jobId] = { ...prev, ...data };
+      updateCard(jobId, data);
+
+      if (data.status === 'done' && prev.status !== 'done') {
+        log(`✓ Completado: ${prev.name || jobId.slice(0,8)} → Listo para descargar`, 'success');
+      }
+      if (data.status === 'error' && prev.status !== 'error') {
+        log(`✗ Error en: ${prev.name || jobId.slice(0,8)} — ${data.error || 'Error desconocido'}`, 'error');
+      }
+    } catch(e) {}
+  }
+
+  updateStats();
+  updateJobCounter();
+}
+
+function updateStats() {
+  const all = Object.values(jobs);
+  document.getElementById('stat-queued').textContent = all.filter(j => j.status === 'queued' || j.status === 'converting').length;
+  document.getElementById('stat-done').textContent = all.filter(j => j.status === 'done').length;
+  document.getElementById('stat-error').textContent = all.filter(j => j.status === 'error').length;
+}
+
+function updateJobCounter() {
+  document.getElementById('job-counter').textContent = `JOBS: ${Object.keys(jobs).length}`;
+}
+
+// Init
+log('TRANSCODEX inicializado — Motor FFmpeg listo', 'success');
+</script>
+</body>
+</html>
