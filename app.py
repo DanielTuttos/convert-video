@@ -1,45 +1,122 @@
-import os
-import uuid
-import subprocess
-import threading
-import json
-import time
-import fcntl
+import os, uuid, subprocess, threading, json, time, re, sqlite3
 from pathlib import Path
 from queue import Queue
+from contextlib import contextmanager
 from flask import Flask, request, jsonify, send_file, send_from_directory
 
 app = Flask(__name__)
 
-UPLOAD_FOLDER  = '/tmp/videoconv/uploads'
-OUTPUT_FOLDER  = '/tmp/videoconv/outputs'
-JOBS_FILE      = '/tmp/videoconv/jobs.json'
-MAX_FILES      = 10
-JOB_TTL        = 3600
-
-# Máximo de conversiones simultáneas (1 = secuencial, 2 = 2 en paralelo)
-# En servidores con 1-2 vCPU lo óptimo es 1. Con 4+ vCPU puedes subir a 2.
-MAX_CONCURRENT = max(1, (os.cpu_count() or 1) // 2)
+UPLOAD_FOLDER = '/tmp/videoconv/uploads'
+OUTPUT_FOLDER = '/tmp/videoconv/outputs'
+DB_PATH       = '/tmp/videoconv/jobs.db'
+MAX_FILES     = 10
+JOB_TTL       = 3600
+CPU_CORES     = os.cpu_count() or 1
+MAX_CONCURRENT = 1  # 1 a la vez: más rápido que N compitiendo por CPU
 
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
-CPU_CORES = os.cpu_count() or 1
+# ── SQLite: mucho más robusto que JSON + fcntl ──────────────────────────────
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as con:
+        con.execute('''CREATE TABLE IF NOT EXISTS jobs (
+            id           TEXT PRIMARY KEY,
+            data         TEXT NOT NULL,
+            created_at   REAL NOT NULL
+        )''')
+        con.commit()
+
+init_db()
+
+@contextmanager
+def get_db():
+    con = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    try:
+        yield con
+        con.commit()
+    finally:
+        con.close()
+
+def db_get(job_id):
+    with get_db() as con:
+        row = con.execute('SELECT data FROM jobs WHERE id=?', (job_id,)).fetchone()
+    return json.loads(row['data']) if row else None
+
+def db_set(job_id, data):
+    with get_db() as con:
+        con.execute('INSERT OR REPLACE INTO jobs (id, data, created_at) VALUES (?,?,?)',
+                    (job_id, json.dumps(data, ensure_ascii=False), data.get('created_at', time.time())))
+
+def db_update(job_id, **kwargs):
+    with get_db() as con:
+        row = con.execute('SELECT data FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if row:
+            data = json.loads(row['data'])
+            data.update(kwargs)
+            con.execute('UPDATE jobs SET data=? WHERE id=?',
+                        (json.dumps(data, ensure_ascii=False), job_id))
+
+def db_delete(job_id):
+    with get_db() as con:
+        con.execute('DELETE FROM jobs WHERE id=?', (job_id,))
+
+def db_cleanup():
+    cutoff = time.time() - JOB_TTL
+    with get_db() as con:
+        rows = con.execute('SELECT data FROM jobs WHERE created_at<?', (cutoff,)).fetchall()
+        for row in rows:
+            d = json.loads(row['data'])
+            p = d.get('output_path','')
+            if p and os.path.exists(p):
+                try: os.remove(p)
+                except: pass
+        con.execute('DELETE FROM jobs WHERE created_at<?', (cutoff,))
+
+# ── Cola de conversión ──────────────────────────────────────────────────────
+
+conversion_queue = Queue()
+
+def queue_worker():
+    while True:
+        args = conversion_queue.get()
+        try:
+            _do_convert(*args)
+        except Exception as e:
+            try: db_update(args[0], status='error', error=str(e))
+            except: pass
+        finally:
+            conversion_queue.task_done()
+
+for _ in range(MAX_CONCURRENT):
+    threading.Thread(target=queue_worker, daemon=True).start()
+
+def cleanup_loop():
+    while True:
+        time.sleep(300)
+        try: db_cleanup()
+        except: pass
+
+threading.Thread(target=cleanup_loop, daemon=True).start()
+
+# ── Formatos ────────────────────────────────────────────────────────────────
 
 SUPPORTED_FORMATS = {
-    'mp4':  {'codec': 'libx264',    'audio': 'aac',        'ext': 'mp4'},
-    'webm': {'codec': 'libvpx-vp9', 'audio': 'libopus',    'ext': 'webm'},
-    'avi':  {'codec': 'mpeg4',      'audio': 'mp3',         'ext': 'avi'},
-    'mov':  {'codec': 'libx264',    'audio': 'aac',         'ext': 'mov'},
-    'mkv':  {'codec': 'libx264',    'audio': 'aac',         'ext': 'mkv'},
-    'flv':  {'codec': 'flv',        'audio': 'mp3',         'ext': 'flv'},
-    'wmv':  {'codec': 'wmv2',       'audio': 'wmav2',       'ext': 'wmv'},
-    'mpeg': {'codec': 'mpeg2video', 'audio': 'mp2',         'ext': 'mpeg'},
-    'gif':  {'codec': 'gif',        'audio': None,          'ext': 'gif'},
-    'mp3':  {'codec': None,         'audio': 'libmp3lame',  'ext': 'mp3'},
-    'aac':  {'codec': None,         'audio': 'aac',         'ext': 'aac'},
-    'wav':  {'codec': None,         'audio': 'pcm_s16le',   'ext': 'wav'},
-    'ogg':  {'codec': None,         'audio': 'libvorbis',   'ext': 'ogg'},
+    'mp4':  {'codec': 'libx264',    'audio': 'aac',       'ext': 'mp4'},
+    'webm': {'codec': 'libvpx-vp9', 'audio': 'libopus',   'ext': 'webm'},
+    'avi':  {'codec': 'mpeg4',      'audio': 'mp3',        'ext': 'avi'},
+    'mov':  {'codec': 'libx264',    'audio': 'aac',        'ext': 'mov'},
+    'mkv':  {'codec': 'libx264',    'audio': 'aac',        'ext': 'mkv'},
+    'flv':  {'codec': 'flv',        'audio': 'mp3',        'ext': 'flv'},
+    'wmv':  {'codec': 'wmv2',       'audio': 'wmav2',      'ext': 'wmv'},
+    'mpeg': {'codec': 'mpeg2video', 'audio': 'mp2',        'ext': 'mpeg'},
+    'gif':  {'codec': 'gif',        'audio': None,         'ext': 'gif'},
+    'mp3':  {'codec': None,         'audio': 'libmp3lame', 'ext': 'mp3'},
+    'aac':  {'codec': None,         'audio': 'aac',        'ext': 'aac'},
+    'wav':  {'codec': None,         'audio': 'pcm_s16le',  'ext': 'wav'},
+    'ogg':  {'codec': None,         'audio': 'libvorbis',  'ext': 'ogg'},
 }
 
 QUALITY_MAP = {
@@ -48,131 +125,7 @@ QUALITY_MAP = {
     'high':   {'crf': '20', 'preset': 'veryfast'},
 }
 
-# ── Cola de conversión ──────────────────────────────────────────────────────
-
-conversion_queue    = Queue()
-active_conversions  = 0
-queue_lock          = threading.Lock()
-
-def queue_worker():
-    """Worker que procesa jobs de la cola de uno en uno (o MAX_CONCURRENT)."""
-    global active_conversions
-    while True:
-        job_args = conversion_queue.get()  # bloquea hasta que haya trabajo
-        try:
-            with queue_lock:
-                active_conversions += 1
-            _do_convert(*job_args)
-        finally:
-            with queue_lock:
-                active_conversions -= 1
-            conversion_queue.task_done()
-
-# Lanzar workers según MAX_CONCURRENT
-for _ in range(MAX_CONCURRENT):
-    t = threading.Thread(target=queue_worker, daemon=True)
-    t.start()
-
-def enqueue_conversion(job_id, input_path, output_path, target_format, quality):
-    """Pone el job en cola y actualiza su posición."""
-    _update_job_safe(job_id, status='queued')
-    conversion_queue.put((job_id, input_path, output_path, target_format, quality))
-    # Calcular posición en cola
-    pos = conversion_queue.qsize()
-    _update_job_safe(job_id, queue_position=pos)
-
-# ── Persistencia en disco ───────────────────────────────────────────────────
-
-def _load_jobs():
-    try:
-        with open(JOBS_FILE, 'r') as f:
-            fcntl.flock(f, fcntl.LOCK_SH)
-            try:
-                return json.load(f)
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
-    except Exception:
-        return {}
-
-def _save_jobs(data):
-    tmp = JOBS_FILE + '.tmp.' + str(os.getpid()) + str(threading.get_ident())
-    with open(tmp, 'w') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            json.dump(data, f)
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
-    os.replace(tmp, JOBS_FILE)
-
-def _update_job_safe(job_id, **kwargs):
-    lock_path = JOBS_FILE + '.lock'
-    with open(lock_path, 'w') as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        try:
-            jobs = _load_jobs()
-            if job_id in jobs:
-                jobs[job_id].update(kwargs)
-                _save_jobs(jobs)
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
-
-def get_job(job_id):
-    return _load_jobs().get(job_id)
-
-def set_job(job_id, data):
-    lock_path = JOBS_FILE + '.lock'
-    with open(lock_path, 'w') as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        try:
-            jobs = _load_jobs()
-            jobs[job_id] = data
-            _save_jobs(jobs)
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
-
-def delete_job(job_id):
-    lock_path = JOBS_FILE + '.lock'
-    with open(lock_path, 'w') as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        try:
-            jobs = _load_jobs()
-            jobs.pop(job_id, None)
-            _save_jobs(jobs)
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
-
-# ── Limpieza automática ─────────────────────────────────────────────────────
-
-def cleanup_loop():
-    while True:
-        time.sleep(300)
-        now = time.time()
-        lock_path = JOBS_FILE + '.lock'
-        try:
-            with open(lock_path, 'w') as lf:
-                fcntl.flock(lf, fcntl.LOCK_EX)
-                try:
-                    jobs = _load_jobs()
-                    to_del = [
-                        jid for jid, j in jobs.items()
-                        if now - j.get('created_at', now) > JOB_TTL
-                    ]
-                    for jid in to_del:
-                        path = jobs[jid].get('output_path', '')
-                        if path and os.path.exists(path):
-                            try: os.remove(path)
-                            except: pass
-                        jobs.pop(jid)
-                    if to_del:
-                        _save_jobs(jobs)
-                finally:
-                    fcntl.flock(lf, fcntl.LOCK_UN)
-        except Exception:
-            pass
-
-threading.Thread(target=cleanup_loop, daemon=True).start()
-
-# ── FFmpeg ──────────────────────────────────────────────────────────────────
+# ── FFmpeg ───────────────────────────────────────────────────────────────────
 
 def get_video_info(filepath):
     try:
@@ -182,84 +135,70 @@ def get_video_info(filepath):
             capture_output=True, text=True, timeout=30)
         data = json.loads(r.stdout)
         duration = float(data.get('format', {}).get('duration', 0))
-        streams = data.get('streams', [])
-        video_codec = next(
-            (s.get('codec_name') for s in streams if s.get('codec_type') == 'video'), None)
-        audio_codec = next(
-            (s.get('codec_name') for s in streams if s.get('codec_type') == 'audio'), None)
-        return duration, video_codec, audio_codec
-    except Exception:
+        streams  = data.get('streams', [])
+        src_v = next((s.get('codec_name') for s in streams if s.get('codec_type')=='video'), None)
+        src_a = next((s.get('codec_name') for s in streams if s.get('codec_type')=='audio'), None)
+        return duration, src_v, src_a
+    except:
         return 0, None, None
 
-def can_remux(src_video, src_audio, target_format):
-    compat = {
-        'mp4':  {'video': ('h264','hevc','h265'), 'audio': ('aac','mp3')},
-        'mkv':  {'video': ('h264','hevc','h265','vp8','vp9','av1'), 'audio': ('aac','mp3','opus','vorbis','flac')},
-        'mov':  {'video': ('h264','hevc','h265'), 'audio': ('aac',)},
-        'webm': {'video': ('vp8','vp9','av1'),    'audio': ('opus','vorbis')},
-    }
-    c = compat.get(target_format)
-    if not c: return False
-    return (src_video and src_video.lower() in c['video'] and
-            src_audio and src_audio.lower() in c['audio'])
+REMUX_COMPAT = {
+    'mp4':  {'v': ('h264','hevc','h265'),                          'a': ('aac','mp3')},
+    'mkv':  {'v': ('h264','hevc','h265','vp8','vp9','av1'),        'a': ('aac','mp3','opus','vorbis','flac')},
+    'mov':  {'v': ('h264','hevc','h265'),                          'a': ('aac',)},
+    'webm': {'v': ('vp8','vp9','av1'),                             'a': ('opus','vorbis')},
+}
 
-def build_ffmpeg_cmd(input_path, output_path, target_format, quality,
-                     src_video_codec, src_audio_codec):
-    fmt = SUPPORTED_FORMATS[target_format]
-    q   = QUALITY_MAP.get(quality, QUALITY_MAP['medium'])
-    audio_only = target_format in ('mp3', 'aac', 'wav', 'ogg')
-
-    cmd = ['ffmpeg', '-threads', str(CPU_CORES), '-i', input_path, '-y']
+def build_cmd(input_path, output_path, target_format, quality, src_v, src_a):
+    fmt   = SUPPORTED_FORMATS[target_format]
+    q     = QUALITY_MAP.get(quality, QUALITY_MAP['medium'])
+    base  = ['ffmpeg', '-threads', str(CPU_CORES), '-i', input_path, '-y']
+    audio_only = target_format in ('mp3','aac','wav','ogg')
 
     if target_format == 'gif':
-        cmd += ['-vf', 'fps=10,scale=320:-1:flags=bilinear', '-loop', '0']
-        return cmd + [output_path], 'recodificar'
+        return base + ['-vf','fps=10,scale=320:-1:flags=bilinear','-loop','0', output_path], 'gif'
 
     if audio_only:
-        cmd += ['-vn']
-        if target_format == 'mp3':
-            cmd += ['-acodec', 'libmp3lame', '-q:a', '4']
-        elif target_format == 'aac':
-            cmd += ['-acodec', 'aac', '-b:a', '192k']
-        elif target_format == 'wav':
-            cmd += ['-acodec', 'pcm_s16le']
-        elif target_format == 'ogg':
-            cmd += ['-acodec', 'libvorbis', '-q:a', '4']
-        return cmd + [output_path], 'audio'
+        audio_args = {
+            'mp3': ['-acodec','libmp3lame','-q:a','4'],
+            'aac': ['-acodec','aac','-b:a','192k'],
+            'wav': ['-acodec','pcm_s16le'],
+            'ogg': ['-acodec','libvorbis','-q:a','4'],
+        }
+        return base + ['-vn'] + audio_args[target_format] + [output_path], 'audio'
 
-    if can_remux(src_video_codec, src_audio_codec, target_format):
-        return cmd + ['-vcodec', 'copy', '-acodec', 'copy', output_path], 'remux'
+    # Remux completo (instantáneo)
+    c = REMUX_COMPAT.get(target_format, {})
+    if (src_v and src_v.lower() in c.get('v',()) and
+        src_a and src_a.lower() in c.get('a',())):
+        return base + ['-vcodec','copy','-acodec','copy', output_path], 'remux'
 
-    video_copy_compat = {
-        'mp4': ('h264','hevc','h265'),
-        'mkv': ('h264','hevc','h265','vp8','vp9','av1'),
-        'mov': ('h264','hevc','h265'),
-    }
-    if src_video_codec and src_video_codec.lower() in video_copy_compat.get(target_format, ()):
-        cmd += ['-vcodec', 'copy']
-        cmd += (['-acodec', fmt['audio'], '-b:a', '192k'] if fmt['audio'] else ['-an'])
-        return cmd + [output_path], 'copy-video'
+    # Copiar solo video
+    v_copy = {'mp4':('h264','hevc','h265'),'mkv':('h264','hevc','h265','vp8','vp9','av1'),'mov':('h264','hevc','h265')}
+    if src_v and src_v.lower() in v_copy.get(target_format,()):
+        a_part = ['-acodec', fmt['audio'], '-b:a','192k'] if fmt['audio'] else ['-an']
+        return base + ['-vcodec','copy'] + a_part + [output_path], 'copy-video'
 
+    # Recodificación completa
+    cmd = base[:]
     if fmt['codec']:
         cmd += ['-vcodec', fmt['codec']]
         if fmt['codec'] == 'libx264':
-            cmd += ['-preset', q['preset'], '-crf', q['crf'],
-                    '-tune', 'fastdecode', '-movflags', '+faststart',
-                    '-threads', str(CPU_CORES)]
+            cmd += ['-preset',q['preset'],'-crf',q['crf'],'-tune','fastdecode',
+                    '-movflags','+faststart','-threads',str(CPU_CORES)]
         elif fmt['codec'] == 'libvpx-vp9':
-            cmd += ['-crf', q['crf'], '-b:v', '0',
-                    '-cpu-used', '5', '-row-mt', '1',
-                    '-threads', str(CPU_CORES)]
+            cmd += ['-crf',q['crf'],'-b:v','0','-cpu-used','5','-row-mt','1',
+                    '-threads',str(CPU_CORES)]
         elif fmt['codec'] == 'mpeg4':
-            cmd += ['-q:v', '6']
-        elif fmt['codec'] in ('flv', 'wmv2', 'mpeg2video'):
-            cmd += ['-b:v', '1500k']
+            cmd += ['-q:v','6']
+        else:
+            cmd += ['-b:v','1500k']
 
     if fmt['audio']:
-        cmd += ['-acodec', fmt['audio']]
-        if fmt['audio'] == 'aac':        cmd += ['-b:a', '192k']
-        elif fmt['audio'] == 'libmp3lame': cmd += ['-q:a', '4']
-        elif fmt['audio'] == 'libopus':  cmd += ['-b:a', '128k']
+        cmd += ['-acodec',fmt['audio']]
+        if fmt['audio']=='aac':         cmd += ['-b:a','192k']
+        elif fmt['audio']=='libmp3lame':cmd += ['-q:a','4']
+        elif fmt['audio']=='libopus':   cmd += ['-b:a','128k']
     else:
         cmd += ['-an']
 
@@ -267,53 +206,61 @@ def build_ffmpeg_cmd(input_path, output_path, target_format, quality,
 
 
 def _do_convert(job_id, input_path, output_path, target_format, quality):
-    """Ejecuta la conversión real. Llamado por el worker de la cola."""
-    _update_job_safe(job_id, status='converting', progress=0, queue_position=0)
+    db_update(job_id, status='converting', progress=0, queue_position=0)
 
-    fmt = SUPPORTED_FORMATS.get(target_format)
-    if not fmt:
-        _update_job_safe(job_id, status='error', error=f'Formato no soportado: {target_format}')
-        return
+    duration, src_v, src_a = get_video_info(input_path)
+    cmd, mode = build_cmd(input_path, output_path, target_format, quality, src_v, src_a)
+    db_update(job_id, conversion_mode=mode)
 
-    duration, src_video, src_audio = get_video_info(input_path)
-    cmd, mode = build_ffmpeg_cmd(input_path, output_path, target_format, quality,
-                                  src_video, src_audio)
-    _update_job_safe(job_id, conversion_mode=mode)
+    # Throttle de progreso: solo escribir en DB cada 2 segundos
+    last_write = [0.0]
 
     try:
         proc = subprocess.Popen(cmd, stderr=subprocess.PIPE,
                                 stdout=subprocess.DEVNULL, text=True)
-        _update_job_safe(job_id, pid=proc.pid)
+        db_update(job_id, pid=proc.pid)
 
         for line in proc.stderr:
             if duration > 0 and 'time=' in line:
+                now = time.time()
+                if now - last_write[0] < 2.0:   # ← máximo 1 escritura cada 2 seg
+                    continue
                 try:
                     ts = line.split('time=')[1].split(' ')[0].strip()
                     if ts and ts != 'N/A':
                         h, m, s = ts.split(':')
                         secs = float(h)*3600 + float(m)*60 + float(s)
-                        _update_job_safe(job_id, progress=min(99, int(secs/duration*100)))
-                except Exception:
+                        db_update(job_id, progress=min(99, int(secs/duration*100)))
+                        last_write[0] = now
+                except:
                     pass
 
         proc.wait()
-
         if proc.returncode == 0:
-            _update_job_safe(job_id, status='done', progress=100,
-                             output_path=output_path,
-                             output_name=os.path.basename(output_path))
+            db_update(job_id, status='done', progress=100,
+                      output_path=output_path,
+                      output_name=os.path.basename(output_path))
         else:
-            _update_job_safe(job_id, status='error', error='FFmpeg terminó con error')
+            db_update(job_id, status='error', error='FFmpeg terminó con error')
 
     except Exception as e:
-        _update_job_safe(job_id, status='error', error=str(e))
+        db_update(job_id, status='error', error=str(e))
     finally:
         if os.path.exists(input_path):
             try: os.remove(input_path)
             except: pass
 
 
-# ── Rutas ───────────────────────────────────────────────────────────────────
+# ── Nombre limpio ────────────────────────────────────────────────────────────
+
+def clean_output_name(filename, target_ext):
+    stem = Path(filename).stem
+    stem = re.sub(r'^[a-f0-9-]{8,}_', '', stem).strip()
+    stem = re.sub(r'^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$', 'video', stem)
+    return (stem or 'video') + '.' + target_ext
+
+
+# ── Rutas ────────────────────────────────────────────────────────────────────
 
 @app.route('/')
 def index():
@@ -326,8 +273,8 @@ def get_formats():
 @app.route('/api/queue-status')
 def queue_status():
     return jsonify({
-        'queued':     conversion_queue.qsize(),
-        'active':     active_conversions,
+        'queued':         conversion_queue.qsize(),
+        'active':         MAX_CONCURRENT - conversion_queue.unfinished_tasks if False else '—',
         'max_concurrent': MAX_CONCURRENT,
     })
 
@@ -347,54 +294,39 @@ def upload():
 
     job_ids = []
     for f in files:
-        if not f.filename:
-            continue
+        if not f.filename: continue
 
         job_id      = str(uuid.uuid4())
         ext         = Path(f.filename).suffix or '.bin'
         input_path  = os.path.join(UPLOAD_FOLDER, f'{job_id}{ext}')
-        # Nombre limpio: solo nombre original + nuevo formato, sin UUID
-        clean_stem  = Path(f.filename).stem
-        # Quitar posibles UUIDs pegados al inicio (ej: "abc123_video.mp4" → "video.mp4")
-        import re
-        clean_stem  = re.sub(r'^[a-f0-9-]{8,}_', '', clean_stem).strip()
-        # Si el nombre entero era un UUID puro, también limpiarlo
-        clean_stem  = re.sub(r'^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$', 'video', clean_stem)
-        if not clean_stem:
-            clean_stem = 'video'
-        output_name = clean_stem + '.' + SUPPORTED_FORMATS[target_format]['ext']
-        # El archivo interno sigue usando UUID para evitar colisiones en disco
+        output_name = clean_output_name(f.filename, SUPPORTED_FORMATS[target_format]['ext'])
         output_path = os.path.join(OUTPUT_FOLDER, f'{job_id}_{output_name}')
 
-        set_job(job_id, {
-            'id':            job_id,
-            'original_name': f.filename,
-            'output_name':   output_name,
-            'status':        'uploading',
-            'progress':      0,
-            'queue_position': 0,
-            'target_format': target_format,
-            'created_at':    time.time(),
+        db_set(job_id, {
+            'id': job_id, 'original_name': f.filename,
+            'output_name': output_name, 'status': 'uploading',
+            'progress': 0, 'queue_position': 0,
+            'target_format': target_format, 'created_at': time.time(),
         })
 
         f.save(input_path)
-        enqueue_conversion(job_id, input_path, output_path, target_format, quality)
+        db_update(job_id, status='queued',
+                  queue_position=conversion_queue.qsize() + 1)
+        conversion_queue.put((job_id, input_path, output_path, target_format, quality))
         job_ids.append(job_id)
 
     return jsonify({'job_ids': job_ids})
 
 @app.route('/api/status/<job_id>')
 def status(job_id):
-    job = get_job(job_id)
-    if not job:
-        return jsonify({'error': 'Job no encontrado'}), 404
-    elapsed = time.time() - job.get('created_at', time.time())
-    job['expires_in'] = max(0, int(JOB_TTL - elapsed))
+    job = db_get(job_id)
+    if not job: return jsonify({'error': 'Job no encontrado'}), 404
+    job['expires_in'] = max(0, int(JOB_TTL - (time.time() - job.get('created_at', time.time()))))
     return jsonify(job)
 
 @app.route('/api/download/<job_id>')
 def download(job_id):
-    job = get_job(job_id)
+    job = db_get(job_id)
     if not job or job.get('status') != 'done':
         return jsonify({'error': 'No disponible'}), 404
     path = job.get('output_path', '')
@@ -404,24 +336,24 @@ def download(job_id):
 
 @app.route('/api/cancel/<job_id>', methods=['POST'])
 def cancel(job_id):
-    job = get_job(job_id)
+    job = db_get(job_id)
     if job:
         pid = job.get('pid')
         if pid:
             try: os.kill(pid, 9)
             except: pass
-        _update_job_safe(job_id, status='cancelled')
+        db_update(job_id, status='cancelled')
     return jsonify({'ok': True})
 
 @app.route('/api/delete/<job_id>', methods=['POST'])
 def delete(job_id):
-    job = get_job(job_id)
+    job = db_get(job_id)
     if job:
         path = job.get('output_path', '')
         if path and os.path.exists(path):
             try: os.remove(path)
             except: pass
-        delete_job(job_id)
+        db_delete(job_id)
     return jsonify({'ok': True})
 
 if __name__ == '__main__':
