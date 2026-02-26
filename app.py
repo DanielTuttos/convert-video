@@ -6,20 +6,24 @@ import json
 import time
 import fcntl
 from pathlib import Path
+from queue import Queue
 from flask import Flask, request, jsonify, send_file, send_from_directory
 
 app = Flask(__name__)
 
-UPLOAD_FOLDER = '/tmp/videoconv/uploads'
-OUTPUT_FOLDER = '/tmp/videoconv/outputs'
-JOBS_FILE     = '/tmp/videoconv/jobs.json'
-MAX_FILES     = 10
-JOB_TTL       = 3600
+UPLOAD_FOLDER  = '/tmp/videoconv/uploads'
+OUTPUT_FOLDER  = '/tmp/videoconv/outputs'
+JOBS_FILE      = '/tmp/videoconv/jobs.json'
+MAX_FILES      = 10
+JOB_TTL        = 3600
+
+# Máximo de conversiones simultáneas (1 = secuencial, 2 = 2 en paralelo)
+# En servidores con 1-2 vCPU lo óptimo es 1. Con 4+ vCPU puedes subir a 2.
+MAX_CONCURRENT = max(1, (os.cpu_count() or 1) // 2)
 
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
-# Detectar núcleos disponibles para dárselos todos a FFmpeg
 CPU_CORES = os.cpu_count() or 1
 
 SUPPORTED_FORMATS = {
@@ -38,15 +42,46 @@ SUPPORTED_FORMATS = {
     'ogg':  {'codec': None,         'audio': 'libvorbis',   'ext': 'ogg'},
 }
 
-# Presets optimizados para velocidad máxima manteniendo calidad aceptable
-# ultrafast = ~5x más rápido que medium, archivo ~20% más grande (vale la pena)
 QUALITY_MAP = {
     'low':    {'crf': '35', 'preset': 'ultrafast'},
-    'medium': {'crf': '26', 'preset': 'superfast'},  # superfast en vez de medium
-    'high':   {'crf': '20', 'preset': 'veryfast'},   # veryfast en vez de slow
+    'medium': {'crf': '26', 'preset': 'superfast'},
+    'high':   {'crf': '20', 'preset': 'veryfast'},
 }
 
-# ── Persistencia en disco ──
+# ── Cola de conversión ──────────────────────────────────────────────────────
+
+conversion_queue    = Queue()
+active_conversions  = 0
+queue_lock          = threading.Lock()
+
+def queue_worker():
+    """Worker que procesa jobs de la cola de uno en uno (o MAX_CONCURRENT)."""
+    global active_conversions
+    while True:
+        job_args = conversion_queue.get()  # bloquea hasta que haya trabajo
+        try:
+            with queue_lock:
+                active_conversions += 1
+            _do_convert(*job_args)
+        finally:
+            with queue_lock:
+                active_conversions -= 1
+            conversion_queue.task_done()
+
+# Lanzar workers según MAX_CONCURRENT
+for _ in range(MAX_CONCURRENT):
+    t = threading.Thread(target=queue_worker, daemon=True)
+    t.start()
+
+def enqueue_conversion(job_id, input_path, output_path, target_format, quality):
+    """Pone el job en cola y actualiza su posición."""
+    _update_job_safe(job_id, status='queued')
+    conversion_queue.put((job_id, input_path, output_path, target_format, quality))
+    # Calcular posición en cola
+    pos = conversion_queue.qsize()
+    _update_job_safe(job_id, queue_position=pos)
+
+# ── Persistencia en disco ───────────────────────────────────────────────────
 
 def _load_jobs():
     try:
@@ -60,7 +95,7 @@ def _load_jobs():
         return {}
 
 def _save_jobs(data):
-    tmp = JOBS_FILE + '.tmp.' + str(os.getpid())
+    tmp = JOBS_FILE + '.tmp.' + str(os.getpid()) + str(threading.get_ident())
     with open(tmp, 'w') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
@@ -106,7 +141,7 @@ def delete_job(job_id):
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
-# ── Limpieza automática ──
+# ── Limpieza automática ─────────────────────────────────────────────────────
 
 def cleanup_loop():
     while True:
@@ -137,10 +172,9 @@ def cleanup_loop():
 
 threading.Thread(target=cleanup_loop, daemon=True).start()
 
-# ── Conversión ──
+# ── FFmpeg ──────────────────────────────────────────────────────────────────
 
 def get_video_info(filepath):
-    """Obtiene duración Y si el video necesita recodificación o solo remux."""
     try:
         r = subprocess.run(
             ['ffprobe', '-v', 'quiet', '-print_format', 'json',
@@ -150,170 +184,105 @@ def get_video_info(filepath):
         duration = float(data.get('format', {}).get('duration', 0))
         streams = data.get('streams', [])
         video_codec = next(
-            (s.get('codec_name') for s in streams if s.get('codec_type') == 'video'),
-            None)
+            (s.get('codec_name') for s in streams if s.get('codec_type') == 'video'), None)
         audio_codec = next(
-            (s.get('codec_name') for s in streams if s.get('codec_type') == 'audio'),
-            None)
+            (s.get('codec_name') for s in streams if s.get('codec_type') == 'audio'), None)
         return duration, video_codec, audio_codec
     except Exception:
         return 0, None, None
 
-def can_remux(src_video_codec, src_audio_codec, target_format):
-    """
-    Si el codec de origen ya es compatible con el contenedor destino,
-    hacemos remux (copiar streams sin recodificar) → instantáneo.
-    """
-    remux_map = {
-        'mp4':  {'video': ('h264', 'hevc', 'h265'), 'audio': ('aac', 'mp3')},
-        'mkv':  {'video': ('h264', 'hevc', 'h265', 'vp8', 'vp9', 'av1'), 'audio': ('aac', 'mp3', 'opus', 'vorbis', 'flac')},
-        'mov':  {'video': ('h264', 'hevc', 'h265'), 'audio': ('aac',)},
-        'webm': {'video': ('vp8', 'vp9', 'av1'), 'audio': ('opus', 'vorbis')},
+def can_remux(src_video, src_audio, target_format):
+    compat = {
+        'mp4':  {'video': ('h264','hevc','h265'), 'audio': ('aac','mp3')},
+        'mkv':  {'video': ('h264','hevc','h265','vp8','vp9','av1'), 'audio': ('aac','mp3','opus','vorbis','flac')},
+        'mov':  {'video': ('h264','hevc','h265'), 'audio': ('aac',)},
+        'webm': {'video': ('vp8','vp9','av1'),    'audio': ('opus','vorbis')},
     }
-    compat = remux_map.get(target_format)
-    if not compat:
-        return False
-    video_ok = src_video_codec and src_video_codec.lower() in compat['video']
-    audio_ok = src_audio_codec and src_audio_codec.lower() in compat['audio']
-    return video_ok and audio_ok
+    c = compat.get(target_format)
+    if not c: return False
+    return (src_video and src_video.lower() in c['video'] and
+            src_audio and src_audio.lower() in c['audio'])
 
 def build_ffmpeg_cmd(input_path, output_path, target_format, quality,
                      src_video_codec, src_audio_codec):
-    """
-    Construye el comando FFmpeg más rápido posible para la conversión pedida.
-    Estrategia de velocidad (de más rápido a más lento):
-      1. Remux (copy) — si los codecs ya son compatibles → casi instantáneo
-      2. Copy video + recodificar solo audio — si solo el audio es incompatible
-      3. Recodificar todo con preset ultrafast/superfast
-    """
     fmt = SUPPORTED_FORMATS[target_format]
     q   = QUALITY_MAP.get(quality, QUALITY_MAP['medium'])
     audio_only = target_format in ('mp3', 'aac', 'wav', 'ogg')
 
-    # Base: entrada + sobrescribir + usar todos los threads disponibles
-    cmd = [
-        'ffmpeg',
-        '-threads', str(CPU_CORES),   # usar todos los núcleos
-        '-i', input_path,
-        '-y',
-    ]
+    cmd = ['ffmpeg', '-threads', str(CPU_CORES), '-i', input_path, '-y']
 
-    # ── Caso especial: GIF ──
     if target_format == 'gif':
-        cmd += [
-            '-vf', 'fps=10,scale=320:-1:flags=bilinear',  # bilinear >> lanczos en velocidad
-            '-loop', '0',
-        ]
-        cmd.append(output_path)
-        return cmd, 'recodificar'
+        cmd += ['-vf', 'fps=10,scale=320:-1:flags=bilinear', '-loop', '0']
+        return cmd + [output_path], 'recodificar'
 
-    # ── Solo audio ──
     if audio_only:
         cmd += ['-vn']
-        if fmt['audio']:
-            if target_format == 'mp3':
-                # -q:a 4 = calidad VBR rápida (~165kbps), más rápido que CBR fijo
-                cmd += ['-acodec', 'libmp3lame', '-q:a', '4']
-            elif target_format == 'aac':
-                cmd += ['-acodec', 'aac', '-b:a', '192k']
-            elif target_format == 'wav':
-                cmd += ['-acodec', 'pcm_s16le']  # sin pérdida, instantáneo
-            elif target_format == 'ogg':
-                cmd += ['-acodec', 'libvorbis', '-q:a', '4']
-        cmd.append(output_path)
-        return cmd, 'audio'
+        if target_format == 'mp3':
+            cmd += ['-acodec', 'libmp3lame', '-q:a', '4']
+        elif target_format == 'aac':
+            cmd += ['-acodec', 'aac', '-b:a', '192k']
+        elif target_format == 'wav':
+            cmd += ['-acodec', 'pcm_s16le']
+        elif target_format == 'ogg':
+            cmd += ['-acodec', 'libvorbis', '-q:a', '4']
+        return cmd + [output_path], 'audio'
 
-    # ── Video: intentar remux primero ──
     if can_remux(src_video_codec, src_audio_codec, target_format):
-        cmd += ['-vcodec', 'copy', '-acodec', 'copy']
-        cmd.append(output_path)
-        return cmd, 'remux'
+        return cmd + ['-vcodec', 'copy', '-acodec', 'copy', output_path], 'remux'
 
-    # ── Video: intentar copiar solo el stream de video ──
-    video_copy_formats = {
-        'mp4': ('h264', 'hevc', 'h265'),
-        'mkv': ('h264', 'hevc', 'h265', 'vp8', 'vp9', 'av1'),
-        'mov': ('h264', 'hevc', 'h265'),
+    video_copy_compat = {
+        'mp4': ('h264','hevc','h265'),
+        'mkv': ('h264','hevc','h265','vp8','vp9','av1'),
+        'mov': ('h264','hevc','h265'),
     }
-    video_compat = video_copy_formats.get(target_format, ())
-    if src_video_codec and src_video_codec.lower() in video_compat:
+    if src_video_codec and src_video_codec.lower() in video_copy_compat.get(target_format, ()):
         cmd += ['-vcodec', 'copy']
-        if fmt['audio']:
-            cmd += ['-acodec', fmt['audio'], '-b:a', '192k']
-        else:
-            cmd += ['-an']
-        cmd.append(output_path)
-        return cmd, 'copy-video'
+        cmd += (['-acodec', fmt['audio'], '-b:a', '192k'] if fmt['audio'] else ['-an'])
+        return cmd + [output_path], 'copy-video'
 
-    # ── Video: recodificación completa optimizada ──
     if fmt['codec']:
         cmd += ['-vcodec', fmt['codec']]
-
         if fmt['codec'] == 'libx264':
-            cmd += [
-                '-preset', q['preset'],
-                '-crf', q['crf'],
-                '-tune', 'fastdecode',       # optimiza para decodificación rápida
-                '-movflags', '+faststart',   # mueve metadatos al inicio (streaming)
-                '-threads', str(CPU_CORES),
-            ]
-
+            cmd += ['-preset', q['preset'], '-crf', q['crf'],
+                    '-tune', 'fastdecode', '-movflags', '+faststart',
+                    '-threads', str(CPU_CORES)]
         elif fmt['codec'] == 'libvpx-vp9':
-            cmd += [
-                '-crf', q['crf'],
-                '-b:v', '0',
-                '-cpu-used', '5',            # 0=calidad máx, 8=velocidad máx; 5 es buen balance
-                '-row-mt', '1',              # multi-threading por filas → usa todos los cores
-                '-threads', str(CPU_CORES),
-            ]
-
+            cmd += ['-crf', q['crf'], '-b:v', '0',
+                    '-cpu-used', '5', '-row-mt', '1',
+                    '-threads', str(CPU_CORES)]
         elif fmt['codec'] == 'mpeg4':
-            cmd += ['-q:v', '6']             # calidad variable rápida para AVI
-
+            cmd += ['-q:v', '6']
         elif fmt['codec'] in ('flv', 'wmv2', 'mpeg2video'):
-            cmd += ['-b:v', '1500k']         # bitrate fijo, más predecible en velocidad
+            cmd += ['-b:v', '1500k']
 
-    # Audio en recodificación completa
     if fmt['audio']:
         cmd += ['-acodec', fmt['audio']]
-        if fmt['audio'] == 'aac':
-            cmd += ['-b:a', '192k']
-        elif fmt['audio'] == 'libmp3lame':
-            cmd += ['-q:a', '4']
-        elif fmt['audio'] == 'libopus':
-            cmd += ['-b:a', '128k']
+        if fmt['audio'] == 'aac':        cmd += ['-b:a', '192k']
+        elif fmt['audio'] == 'libmp3lame': cmd += ['-q:a', '4']
+        elif fmt['audio'] == 'libopus':  cmd += ['-b:a', '128k']
     else:
         cmd += ['-an']
 
-    cmd.append(output_path)
-    return cmd, 'recodificar'
+    return cmd + [output_path], 'recodificar'
 
 
-def convert_video(job_id, input_path, output_path, target_format, quality):
-    _update_job_safe(job_id, status='converting', progress=0)
+def _do_convert(job_id, input_path, output_path, target_format, quality):
+    """Ejecuta la conversión real. Llamado por el worker de la cola."""
+    _update_job_safe(job_id, status='converting', progress=0, queue_position=0)
 
     fmt = SUPPORTED_FORMATS.get(target_format)
     if not fmt:
         _update_job_safe(job_id, status='error', error=f'Formato no soportado: {target_format}')
         return
 
-    duration, src_video_codec, src_audio_codec = get_video_info(input_path)
-
-    cmd, mode = build_ffmpeg_cmd(
-        input_path, output_path, target_format, quality,
-        src_video_codec, src_audio_codec
-    )
-
-    # Loguear el modo para depuración
+    duration, src_video, src_audio = get_video_info(input_path)
+    cmd, mode = build_ffmpeg_cmd(input_path, output_path, target_format, quality,
+                                  src_video, src_audio)
     _update_job_safe(job_id, conversion_mode=mode)
 
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stderr=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            text=True
-        )
+        proc = subprocess.Popen(cmd, stderr=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, text=True)
         _update_job_safe(job_id, pid=proc.pid)
 
         for line in proc.stderr:
@@ -323,19 +292,16 @@ def convert_video(job_id, input_path, output_path, target_format, quality):
                     if ts and ts != 'N/A':
                         h, m, s = ts.split(':')
                         secs = float(h)*3600 + float(m)*60 + float(s)
-                        prog = min(99, int(secs / duration * 100))
-                        _update_job_safe(job_id, progress=prog)
+                        _update_job_safe(job_id, progress=min(99, int(secs/duration*100)))
                 except Exception:
                     pass
 
         proc.wait()
 
         if proc.returncode == 0:
-            _update_job_safe(job_id,
-                status='done',
-                progress=100,
-                output_path=output_path,
-                output_name=os.path.basename(output_path))
+            _update_job_safe(job_id, status='done', progress=100,
+                             output_path=output_path,
+                             output_name=os.path.basename(output_path))
         else:
             _update_job_safe(job_id, status='error', error='FFmpeg terminó con error')
 
@@ -347,7 +313,7 @@ def convert_video(job_id, input_path, output_path, target_format, quality):
             except: pass
 
 
-# ── Rutas ──
+# ── Rutas ───────────────────────────────────────────────────────────────────
 
 @app.route('/')
 def index():
@@ -356,6 +322,14 @@ def index():
 @app.route('/api/formats')
 def get_formats():
     return jsonify(list(SUPPORTED_FORMATS.keys()))
+
+@app.route('/api/queue-status')
+def queue_status():
+    return jsonify({
+        'queued':     conversion_queue.qsize(),
+        'active':     active_conversions,
+        'max_concurrent': MAX_CONCURRENT,
+    })
 
 @app.route('/api/upload', methods=['POST'])
 def upload():
@@ -379,7 +353,17 @@ def upload():
         job_id      = str(uuid.uuid4())
         ext         = Path(f.filename).suffix or '.bin'
         input_path  = os.path.join(UPLOAD_FOLDER, f'{job_id}{ext}')
-        output_name = Path(f.filename).stem + '.' + SUPPORTED_FORMATS[target_format]['ext']
+        # Nombre limpio: solo nombre original + nuevo formato, sin UUID
+        clean_stem  = Path(f.filename).stem
+        # Quitar posibles UUIDs pegados al inicio (ej: "abc123_video.mp4" → "video.mp4")
+        import re
+        clean_stem  = re.sub(r'^[a-f0-9-]{8,}_', '', clean_stem).strip()
+        # Si el nombre entero era un UUID puro, también limpiarlo
+        clean_stem  = re.sub(r'^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$', 'video', clean_stem)
+        if not clean_stem:
+            clean_stem = 'video'
+        output_name = clean_stem + '.' + SUPPORTED_FORMATS[target_format]['ext']
+        # El archivo interno sigue usando UUID para evitar colisiones en disco
         output_path = os.path.join(OUTPUT_FOLDER, f'{job_id}_{output_name}')
 
         set_job(job_id, {
@@ -388,18 +372,13 @@ def upload():
             'output_name':   output_name,
             'status':        'uploading',
             'progress':      0,
+            'queue_position': 0,
             'target_format': target_format,
             'created_at':    time.time(),
         })
 
         f.save(input_path)
-        _update_job_safe(job_id, status='queued')
-
-        threading.Thread(
-            target=convert_video,
-            args=(job_id, input_path, output_path, target_format, quality),
-            daemon=True
-        ).start()
+        enqueue_conversion(job_id, input_path, output_path, target_format, quality)
         job_ids.append(job_id)
 
     return jsonify({'job_ids': job_ids})

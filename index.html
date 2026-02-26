@@ -684,6 +684,7 @@
       <div class="status-item">MOTOR: FFMPEG 6.1.1</div>
       <div class="status-item">MÁXIMO: 10 ARCHIVOS / 4GB c/u</div>
       <div class="status-item" id="job-counter">JOBS: 0</div>
+      <div class="status-item" id="queue-counter">COLA: 0 | ACTIVOS: 0</div>
     </div>
   </div>
 </div>
@@ -990,8 +991,9 @@ function updateCard(jobId, job) {
 
   if (statusEl) {
     statusEl.className = `file-status status-${job.status}`;
+    const pos = job.queue_position > 0 ? ` #${job.queue_position}` : '';
     const labels = {
-      queued: 'EN COLA', uploading: 'SUBIENDO', converting: `CONVIRTIENDO ${job.progress||0}%`,
+      queued: `EN COLA${pos}`, uploading: 'SUBIENDO', converting: `CONVIRTIENDO ${job.progress||0}%`,
       done: 'COMPLETO ✓', error: 'ERROR ✗', cancelled: 'CANCELADO'
     };
     statusEl.textContent = labels[job.status] || job.status.toUpperCase();
@@ -1059,6 +1061,14 @@ function startPolling() {
 }
 
 async function pollJobs() {
+  // Actualizar estado global de la cola
+  try {
+    const qres = await fetch('/api/queue-status');
+    const qdata = await qres.json();
+    document.getElementById('queue-counter').textContent =
+      `COLA: ${qdata.queued} | ACTIVOS: ${qdata.active}/${qdata.max_concurrent}`;
+  } catch(e) {}
+
   const activeJobIds = Object.keys(jobs).filter(id => {
     const j = jobs[id];
     return j.status !== 'done' && j.status !== 'error' && j.status !== 'cancelled';
