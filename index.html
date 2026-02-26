@@ -930,51 +930,66 @@ document.getElementById('btn-clear').addEventListener('click', () => {
 document.getElementById('btn-convert').addEventListener('click', async () => {
   if (pendingFiles.length === 0) return;
 
-  const format = document.getElementById('format-select').value;
-  const btn = document.getElementById('btn-convert');
-  btn.disabled = true;
-
-  const formData = new FormData();
-  formData.append('format', format);
-  formData.append('quality', quality);
-  pendingFiles.forEach(({ file }) => formData.append('videos', file));
+  const format   = document.getElementById('format-select').value;
+  const btn      = document.getElementById('btn-convert');
+  btn.disabled   = true;
 
   log(`Iniciando conversión de ${pendingFiles.length} archivo(s) → ${format.toUpperCase()}`, 'info');
 
-  try {
-    const res = await fetch('/api/upload', { method: 'POST', body: formData });
-    const data = await res.json();
+  // Subir archivos de uno en uno para evitar timeout en Railway
+  const toProcess = [...pendingFiles];
+  pendingFiles = [];
+  updateConvertBtn();
 
-    if (data.error) {
-      log(`ERROR: ${data.error}`, 'error');
-      btn.disabled = false;
-      return;
-    }
+  for (const { file, localId } of toProcess) {
+    try {
+      // Paso 1: registrar el job (respuesta inmediata, sin archivo)
+      const regRes = await fetch('/api/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, format, quality })
+      });
+      const regData = await regRes.json();
+      if (regData.error) {
+        log(`ERROR registrando ${file.name}: ${regData.error}`, 'error');
+        continue;
+      }
 
-    // Map job ids to local files
-    data.job_ids.forEach((jobId, i) => {
-      const { file, localId } = pendingFiles[i];
-      jobs[jobId] = { localId, name: file.name, status: 'queued' };
+      const jobId = regData.job_id;
+      jobs[jobId] = { localId, name: file.name, status: 'uploading' };
 
-      // Update card
+      // Actualizar card con nuevo jobId
       const card = document.getElementById('card-' + localId);
       if (card) {
         card.id = 'card-' + jobId;
-        card.dataset.jobId = jobId;
-        updateCard(jobId, { status: 'queued', progress: 0 });
+        updateCard(jobId, { status: 'uploading', progress: 0 });
       }
-      log(`Job creado [${jobId.slice(0,8)}] para: ${file.name}`, 'info');
-    });
+      log(`[${jobId.slice(0,8)}] Subiendo: ${file.name}`, 'info');
 
-    pendingFiles = [];
-    updateConvertBtn();
-    startPolling();
-    updateJobCounter();
+      // Paso 2: subir el archivo individualmente
+      const formData = new FormData();
+      formData.append('file', file);
+      const upRes = await fetch(`/api/upload/${jobId}`, {
+        method: 'POST',
+        body: formData
+      });
+      const upData = await upRes.json();
+      if (upData.error) {
+        log(`ERROR subiendo ${file.name}: ${upData.error}`, 'error');
+        updateCard(jobId, { status: 'error', progress: 0 });
+      } else {
+        log(`[${jobId.slice(0,8)}] En cola #${upData.queue_position}: ${file.name}`, 'info');
+        updateCard(jobId, { status: 'queued', progress: 0, queue_position: upData.queue_position });
+      }
 
-  } catch(e) {
-    log(`ERROR DE RED: ${e.message}`, 'error');
-    btn.disabled = false;
+    } catch(e) {
+      log(`ERROR de red con ${file.name}: ${e.message}`, 'error');
+    }
   }
+
+  startPolling();
+  updateJobCounter();
+  btn.disabled = false;
 });
 
 function updateCard(jobId, job) {
